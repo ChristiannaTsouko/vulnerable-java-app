@@ -1,11 +1,14 @@
 package com.example.vulnerable;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.web.util.HtmlUtils;
 import org.springframework.web.bind.annotation.*;
 import org.w3c.dom.Document;
 import org.yaml.snakeyaml.Yaml;
 
-import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
 import javax.xml.parsers.DocumentBuilder;
 import javax.xml.parsers.DocumentBuilderFactory;
@@ -14,8 +17,12 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.file.Files;
 import java.nio.file.Paths;
-import java.security.MessageDigest;
-import java.sql.*;
+import java.security.GeneralSecurityException;
+import java.security.SecureRandom;
+import javax.crypto.SecretKeyFactory;
+import javax.crypto.spec.PBEKeySpec;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.StandardOpenOption;
 import java.util.*;
 
 /**
@@ -25,6 +32,11 @@ import java.util.*;
 @RestController
 @RequestMapping("/api")
 public class VulnerableController {
+
+    private static final Logger LOGGER = LoggerFactory.getLogger(VulnerableController.class);
+    private static final SecureRandom SECURE_RANDOM = new SecureRandom();
+    private static final ObjectMapper JSON_MAPPER = new ObjectMapper()
+            .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
 
     // In-memory user store (simulating database)
     private static final List<Map<String, Object>> users = new ArrayList<>();
@@ -58,7 +70,7 @@ public class VulnerableController {
                     <h2>Available Endpoints:</h2>
                     <ul>
                         <li>POST /api/login - SQL Injection</li>
-                        <li>GET /api/exec?cmd=ls - Command Injection</li>
+                        <li>GET /api/exec?cmd=date - Allowed operations</li>
                         <li>GET /api/files?filename=test.txt - Path Traversal</li>
                         <li>POST /api/upload - Unrestricted File Upload</li>
                         <li>GET /api/search?query=test - XSS</li>
@@ -71,7 +83,7 @@ public class VulnerableController {
                         <li>POST /api/parse-yaml - YAML Deserialization</li>
                         <li>POST /api/register - Mass Assignment</li>
                         <li>GET /api/debug - Sensitive Data Exposure</li>
-                        <li>GET /redirect?url= - Open Redirect</li>
+                        <li>GET /api/redirect?url=/api/health - Allowed redirect</li>
                     </ul>
                 </body>
                 </html>
@@ -82,11 +94,9 @@ public class VulnerableController {
     @PostMapping("/login")
     public Map<String, Object> login(@RequestBody Map<String, String> credentials) {
         String username = credentials.get("username");
-        String password = credentials.get("password");
 
-        // Vulnerable: Direct string concatenation simulating SQL injection
-        String query = "SELECT * FROM users WHERE username = '" + username + "' AND password = '" + password + "'";
-        System.out.println("Query: " + query);  // This would be vulnerable in real SQL
+        // Log the event without exposing credentials or constructing an unused SQL query.
+        LOGGER.info("Login request received");
 
         Map<String, Object> response = new HashMap<>();
         for (Map<String, Object> user : users) {
@@ -105,68 +115,91 @@ public class VulnerableController {
         return response;
     }
 
-    // VULNERABILITY: Command Injection (CWE-78)
+    // FIX: Command Injection (CWE-78) and InterruptedException.
     @GetMapping("/exec")
     public Map<String, Object> executeCommand(@RequestParam String cmd) {
         Map<String, Object> response = new HashMap<>();
-        try {
-            // Vulnerable: User input directly in shell command
-            Process process = Runtime.getRuntime().exec(cmd);
-            BufferedReader reader = new BufferedReader(new InputStreamReader(process.getInputStream()));
-            StringBuilder output = new StringBuilder();
-            String line;
-            while ((line = reader.readLine()) != null) {
-                output.append(line).append("\n");
-            }
-            process.waitFor();
 
-            response.put("success", true);
-            response.put("output", output.toString());
-        } catch (Exception e) {
-            response.put("error", e.getMessage());
+        // Only predefined Java operations are allowed; no operating-system process is started.
+        switch (cmd) {
+            case "date":
+                response.put("success", true);
+                response.put("output", java.time.LocalDate.now().toString());
+                break;
+            case "time":
+                response.put("success", true);
+                response.put("output", java.time.LocalTime.now().toString());
+                break;
+            default:
+                response.put("success", false);
+                response.put("error", "Command not allowed");
         }
         return response;
     }
 
-    // VULNERABILITY: Path Traversal (CWE-22)
+    // FIX: Path Traversal (CWE-22)
     @GetMapping("/files")
     public Map<String, Object> getFile(@RequestParam String filename) {
         Map<String, Object> response = new HashMap<>();
+
         try {
-            // Vulnerable: No sanitization of file path
-            String filePath = System.getProperty("user.dir") + "/uploads/" + filename;
-            String content = new String(Files.readAllBytes(Paths.get(filePath)));
-            response.put("content", content);
+            if (!filename.matches("[a-zA-Z0-9_-]+\\.[a-zA-Z0-9]+")) {
+                response.put("error", "Invalid filename");
+                return response;
+            }
+
+            var uploadDir = Paths.get(System.getProperty("user.dir"), "uploads").toRealPath();
+            var filePath = uploadDir.resolve(filename).normalize().toRealPath();
+
+            if (!filePath.startsWith(uploadDir) || !Files.isRegularFile(filePath)) {
+                response.put("error", "Access denied");
+                return response;
+            }
+
+            response.put("content", Files.readString(filePath, StandardCharsets.UTF_8));
         } catch (IOException e) {
             response.put("error", "File not found");
         }
         return response;
     }
 
-    // VULNERABILITY: Unrestricted File Upload (CWE-434)
+    // FIX: Path Traversal (CWE-22) and unrestricted file upload (CWE-434).
     @PostMapping("/upload")
     public Map<String, Object> uploadFile(@RequestParam("file") String fileContent,
                                           @RequestParam("filename") String filename) {
         Map<String, Object> response = new HashMap<>();
         try {
-            // Vulnerable: No file type validation, no size limits
-            String uploadPath = System.getProperty("user.dir") + "/uploads/" + filename;
-            Files.write(Paths.get(uploadPath), fileContent.getBytes());
+            if (!filename.matches("[a-zA-Z0-9_-]+\\.txt")) {
+                response.put("error", "Invalid filename or file type");
+                return response;
+            }
+            byte[] content = fileContent.getBytes(StandardCharsets.UTF_8);
+            if (content.length > 1048576) {
+                response.put("error", "File too large");
+                return response;
+            }
 
+            var uploadDir = Paths.get(System.getProperty("user.dir"), "uploads").toRealPath();
+            var uploadPath = uploadDir.resolve(filename).normalize();
+            if (!uploadPath.startsWith(uploadDir)) {
+                response.put("error", "Access denied");
+                return response;
+            }
+
+            // CREATE_NEW prevents overwriting an existing file or following an existing link.
+            Files.write(uploadPath, content, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
             response.put("success", true);
             response.put("filename", filename);
-            response.put("path", uploadPath);
         } catch (IOException e) {
-            response.put("error", e.getMessage());
+            response.put("error", "File upload failed");
         }
         return response;
     }
 
-    // VULNERABILITY: Cross-Site Scripting (XSS) (CWE-79)
+    // FIX: Reflected Cross-Site Scripting (CWE-79).
     @GetMapping("/search")
     public String search(@RequestParam String query) {
-        // Vulnerable: Reflects user input without sanitization
-        return "<h1>Search Results for: " + query + "</h1>";
+        return "<h1>Search Results for: " + HtmlUtils.htmlEscape(query) + "</h1>";
     }
 
     // VULNERABILITY: Server-Side Request Forgery (SSRF) (CWE-918)
@@ -211,20 +244,24 @@ public class VulnerableController {
         return response;
     }
 
-    // VULNERABILITY: Insecure Deserialization (CWE-502)
+    // FIX: Insecure Deserialization (CWE-502).
     @PostMapping("/deserialize")
     public Map<String, Object> deserialize(@RequestBody byte[] data) {
         Map<String, Object> response = new HashMap<>();
+        if (data.length == 0 || data.length > 65536) {
+            response.put("error", "Invalid JSON size");
+            return response;
+        }
         try {
-            // Vulnerable: Deserializing untrusted data
-            ByteArrayInputStream bis = new ByteArrayInputStream(data);
-            ObjectInputStream ois = new ObjectInputStream(bis);
-            Object obj = ois.readObject();
-            ois.close();
-
-            response.put("result", obj.toString());
-        } catch (Exception e) {
-            response.put("error", e.getMessage());
+            // Parse a JSON tree rather than instantiate arbitrary Java objects.
+            var document = JSON_MAPPER.readTree(data);
+            if (document == null || document.isMissingNode()) {
+                response.put("error", "Invalid JSON");
+                return response;
+            }
+            response.put("result", document.toString());
+        } catch (IOException e) {
+            response.put("error", "Invalid JSON");
         }
         return response;
     }
@@ -322,60 +359,73 @@ public class VulnerableController {
         return response;
     }
 
-    // VULNERABILITY: Insecure Randomness (CWE-330)
+    // FIX: Use StringBuilder and generate tokens with cryptographically secure randomness.
     @GetMapping("/token")
     public Map<String, Object> getToken() {
-        // Vulnerable: Random is not cryptographically secure
-        Random random = new Random();
-        String token = "";
+        StringBuilder token = new StringBuilder(16);
         for (int i = 0; i < 16; i++) {
-            token += (char) ('a' + random.nextInt(26));
+            token.append((char) ('a' + SECURE_RANDOM.nextInt(26)));
         }
-
         Map<String, Object> response = new HashMap<>();
-        response.put("token", token);
+        response.put("token", token.toString());
         return response;
     }
 
-    // VULNERABILITY: Open Redirect (CWE-601)
+    // FIX: Open Redirect (CWE-601).
     @GetMapping("/redirect")
     public void redirect(@RequestParam String url, HttpServletResponse response) throws IOException {
-        // Vulnerable: No validation of redirect URL
-        response.sendRedirect(url);
+        // Redirect only to known application endpoints, never to an arbitrary user-supplied URL.
+        switch (url) {
+            case "/api/":
+                response.sendRedirect("/api/");
+                break;
+            case "/api/health":
+                response.sendRedirect("/api/health");
+                break;
+            default:
+                response.sendError(HttpServletResponse.SC_BAD_REQUEST, "Redirect not allowed");
+        }
     }
 
-    // VULNERABILITY: Information Disclosure through Error Messages (CWE-209)
+    // FIX: Use a specific exception and avoid returning internal diagnostic details.
     @GetMapping("/error-test")
     public Map<String, Object> errorTest() {
         Map<String, Object> response = new HashMap<>();
         try {
-            throw new Exception("Database connection failed: jdbc:mysql://admin:password@localhost:3306/mydb");
-        } catch (Exception e) {
-            // Vulnerable: Exposes sensitive information in error message
-            response.put("error", e.getMessage());
-            response.put("stackTrace", Arrays.toString(e.getStackTrace()));
+            throw new IllegalStateException("Simulated database connection failure");
+        } catch (IllegalStateException e) {
+            LOGGER.warn("Simulated database connection failure");
+            response.put("error", "Database connection failed");
         }
         return response;
     }
 
-    // VULNERABILITY: Weak Cryptography (CWE-327)
+    // FIX: Weak Cryptography (CWE-327) - salted password derivation instead of MD5.
     @PostMapping("/hash")
     public Map<String, Object> hashPassword(@RequestBody Map<String, String> request) {
         Map<String, Object> response = new HashMap<>();
-        try {
-            String password = request.get("password");
-            // Vulnerable: Using weak hash algorithm (MD5)
-            MessageDigest md = MessageDigest.getInstance("MD5");
-            byte[] hash = md.digest(password.getBytes());
-            StringBuilder hexString = new StringBuilder();
-            for (byte b : hash) {
-                hexString.append(String.format("%02x", b));
-            }
+        String password = request.get("password");
+        if (password == null || password.isEmpty() || password.length() > 1024) {
+            response.put("error", "Invalid password");
+            return response;
+        }
 
-            response.put("hash", hexString.toString());
-            response.put("algorithm", "MD5");
-        } catch (Exception e) {
-            response.put("error", e.getMessage());
+        byte[] salt = new byte[16];
+        SECURE_RANDOM.nextBytes(salt);
+        int iterations = 600000;
+        PBEKeySpec spec = new PBEKeySpec(password.toCharArray(), salt, iterations, 256);
+        try {
+            String algorithm = "PBKDF2WithHmacSHA256";
+            byte[] hash = SecretKeyFactory.getInstance(algorithm).generateSecret(spec).getEncoded();
+            response.put("hash", Base64.getEncoder().encodeToString(hash));
+            response.put("salt", Base64.getEncoder().encodeToString(salt));
+            response.put("iterations", iterations);
+            response.put("algorithm", algorithm);
+        } catch (GeneralSecurityException e) {
+            LOGGER.error("Password hashing failed");
+            response.put("error", "Password hashing failed");
+        } finally {
+            spec.clearPassword();
         }
         return response;
     }
